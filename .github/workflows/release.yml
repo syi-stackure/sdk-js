@@ -33,6 +33,7 @@ jobs:
         run: npm install -g npm@latest
       - run: npm install
       - run: npm run build
+      - run: npm test
       - name: Set version in package.json
         run: npm pkg set version="${{ steps.v.outputs.version }}"
       - name: Pack

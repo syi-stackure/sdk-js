@@ -467,6 +467,7 @@ function withFacts<T extends Session>(s: T): T {
 
 export interface Validated {
   events_waiting?: number;
+  renewed?: boolean;
 }
 
 export interface McpSession extends Session {

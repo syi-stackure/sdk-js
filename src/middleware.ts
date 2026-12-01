@@ -9,7 +9,7 @@ import {
   HOME_PAGE,
   MAX_HANDOFF_BODY,
   SESSION_COOKIE,
-  SESSION_MAX_AGE,
+  SESSION_COOKIE_MAX_AGE,
   SIGN_IN_PAGE,
   SIGN_OUT_PAGE,
   TOKEN_PARAM,
@@ -66,30 +66,34 @@ function isHttps(req: IncomingMessage): boolean {
  * ```
  */
 export async function verify(req: IncomingMessage): Promise<VerifyResult> {
-  return check(req);
+  return (await check(req))[0];
 }
 
-async function check(req: IncomingMessage, dev?: DevSignIn): Promise<VerifyResult> {
+async function check(req: IncomingMessage, dev?: DevSignIn): Promise<[VerifyResult, boolean]> {
   let session: Session;
+  let renewed: boolean;
   try {
-    session = await validate(sessionToken(req), req, dev);
+    [session, renewed] = await validate(sessionToken(req), req, dev);
   } catch (e) {
-    return { authenticated: false, error: verifyFailed(e) };
+    return [{ authenticated: false, error: verifyFailed(e) }, false];
   }
 
   const user = session.user;
   if (!session.authenticated || !user) {
-    return {
-      authenticated: false,
-      error: {
-        code: 401,
-        message: 'Valid authentication required',
-        sign_in_url: session.sign_in_url,
+    return [
+      {
+        authenticated: false,
+        error: {
+          code: 401,
+          message: 'Valid authentication required',
+          sign_in_url: session.sign_in_url,
+        },
       },
-    };
+      false,
+    ];
   }
 
-  return { authenticated: true, user };
+  return [{ authenticated: true, user }, renewed];
 }
 
 /**
@@ -100,13 +104,13 @@ async function check(req: IncomingMessage, dev?: DevSignIn): Promise<VerifyResul
  * Most callers want `verify()` or `auth()` instead.
  */
 export async function validateSession(req: IncomingMessage): Promise<Session> {
-  return validate(sessionToken(req), req);
+  return (await validate(sessionToken(req), req))[0];
 }
 
-async function validate(token: string, req: IncomingMessage, dev?: DevSignIn): Promise<Session> {
-  const { events_waiting, ...session } = await validateToken(token, req, dev);
+async function validate(token: string, req: IncomingMessage, dev?: DevSignIn): Promise<[Session, boolean]> {
+  const { events_waiting, renewed, ...session } = await validateToken(token, req, dev);
   noteEvents(events_waiting);
-  return session;
+  return [session, renewed ?? false];
 }
 
 function verifyFailed(e: unknown): VerifyError {
@@ -202,14 +206,14 @@ async function adoptToken(req: StackureRequest, res: ServerResponse): Promise<bo
   if (!token) return false;
   let session: Session;
   try {
-    session = await validate(token, req);
+    [session] = await validate(token, req);
   } catch (e) {
     refuse(req, res, verifyFailed(e));
     return true;
   }
   if (!session.authenticated) return false;
 
-  setCookie(res, SESSION_COOKIE, token, isHttps(req), SESSION_MAX_AGE);
+  setCookie(res, SESSION_COOKIE, token, isHttps(req), SESSION_COOKIE_MAX_AGE);
   redirect(res, 303, here(req));
   return true;
 }
@@ -247,7 +251,7 @@ async function redeemCode(req: StackureRequest, res: ServerResponse): Promise<bo
     return true;
   }
 
-  setCookie(res, SESSION_COOKIE, token, secure, SESSION_MAX_AGE);
+  setCookie(res, SESSION_COOKIE, token, secure, SESSION_COOKIE_MAX_AGE);
   redirect(res, 303, here(req));
   return true;
 }
@@ -284,7 +288,7 @@ export function auth() {
     if (local && ((await stashCode(req, res)) || (await redeemCode(req, res)))) return;
 
     const verifier = local ? randomBytes(VERIFIER_BYTES).toString('base64url') : '';
-    const result = await check(req, local ? devSignIn(req, verifier) : undefined);
+    const [result, renewed] = await check(req, local ? devSignIn(req, verifier) : undefined);
     const err = result.error;
 
     if (!result.authenticated && err) {
@@ -298,6 +302,7 @@ export function auth() {
       return;
     }
 
+    if (renewed) setCookie(res, SESSION_COOKIE, sessionToken(req), isHttps(req), SESSION_COOKIE_MAX_AGE);
     req.user = result.user;
     next();
   };
