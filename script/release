@@ -5,9 +5,7 @@ cd "$(dirname "$0")/.."
 git fetch -q --tags origin main
 [ -z "$(git status --porcelain)" ] && [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || { echo "release needs a clean checkout of origin/main" >&2; exit 1; }
 version=1.$(date -u +%Y%m%d).$(git tag -l 'v1.*' | awk -F. '$3>n{n=$3}END{print n+1}')
-npm install
-npm run build
-npm test
+script/check
 trap 'git checkout -- package.json' EXIT
 npm pkg set version="$version"
 npm publish --access public --//registry.npmjs.org/:_authToken="$NPM_TOKEN"
