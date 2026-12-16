@@ -18,7 +18,7 @@ before(async () => {
 after(() => api.close());
 
 async function run(response) {
-  body = JSON.stringify({ authenticated: true, user: { user_email: 'a@b.co' }, ...response });
+  body = JSON.stringify({ authenticated: true, user: { user_email: 'user@example.com' }, ...response });
   const headers = new Map();
   const req = { method: 'GET', url: '/', headers: { cookie: `stackure_session=${token}`, host: 'app.example.com', 'x-forwarded-proto': 'https' }, socket: {} };
   const res = { getHeader: (k) => headers.get(k), setHeader: (k, v) => headers.set(k, v) };
