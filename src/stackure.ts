@@ -1,4 +1,6 @@
-import type { IncomingMessage } from 'node:http';
+import http, { type IncomingHttpHeaders, type IncomingMessage } from 'node:http';
+import https from 'node:https';
+import { text } from 'node:stream/consumers';
 import {
   DIRECTORY_TEAMS_PATH,
   DIRECTORY_USERS_PATH,
@@ -112,7 +114,27 @@ interface CallOpts {
   ignoreBody?: boolean;
   ua?: string;
   ip?: string;
-  seen?: (h: Headers) => void;
+  seen?: (h: IncomingHttpHeaders) => void;
+}
+
+interface Reply {
+  status: number;
+  headers: IncomingHttpHeaders;
+  text: string;
+}
+
+function send(url: string, options: http.RequestOptions, body: string | undefined, fresh: boolean): Promise<Reply> {
+  const protocol = url.toLowerCase().startsWith('https:') ? https : http;
+  const shared = protocol.globalAgent as https.Agent;
+  const agent = fresh ? new protocol.Agent({ ...shared.options, keepAlive: false }) : shared;
+  return new Promise((resolve, reject) => {
+    protocol
+      .request(url, { ...options, agent }, (res) => {
+        text(res).then((t) => resolve({ status: res.statusCode ?? 0, headers: res.headers, text: t }), reject);
+      })
+      .on('error', reject)
+      .end(body);
+  });
 }
 
 async function request<T>(method: string, path: string, o: CallOpts = {}): Promise<T> {
@@ -138,15 +160,9 @@ async function request<T>(method: string, path: string, o: CallOpts = {}): Promi
     const remaining = Math.max(0, start + REQUEST_TIMEOUT_MS - performance.now());
     const signal = AbortSignal.timeout(Math.floor(hasRetry(attempt) ? remaining / (MAX_RETRIES - attempt + 1) : remaining));
 
-    let res: Response;
+    let res: Reply;
     try {
-      res = await fetch(url, {
-        method,
-        headers,
-        ...(body !== undefined && { body }),
-        redirect: 'manual',
-        signal,
-      });
+      res = await send(url, { method, headers, signal }, body, attempt > 0);
     } catch (e) {
       if (signal.aborted) {
         if (hasRetry(attempt)) continue;
@@ -165,38 +181,23 @@ async function request<T>(method: string, path: string, o: CallOpts = {}): Promi
       last = new StackureError('network', `server error (${res.status})`, res.status);
       continue;
     }
-    if (o.ignoreBody) {
-      res.body?.cancel().catch(() => {});
-      return (res.ok ? undefined : handleResponse(res, '')) as T;
-    }
-    let text: string;
-    try {
-      text = await res.text();
-    } catch {
-      if (signal.aborted) {
-        if (hasRetry(attempt)) continue;
-        throw timeout();
-      }
-      last = new StackureError('network', 'failed to read response body', res.status);
-      if (canRetry(attempt)) continue;
-      throw last;
-    }
-    return handleResponse<T>(res, text);
+    return handleResponse<T>(res, o.ignoreBody);
   }
 
   throw last ?? new StackureError('network', 'request failed after retries');
 }
 
-function handleResponse<T>(res: Response, text: string): T {
-  if (!res.ok) {
-    const t = text || 'unknown error';
+function handleResponse<T>(res: Reply, ignoreBody = false): T {
+  if (res.status < 200 || res.status > 299) {
+    const t = res.text || 'unknown error';
     if (res.status === 401) throw new StackureError('auth', t, 401);
     if (res.status === 403) throw new StackureError('forbidden', t, 403);
     throw new StackureError('network', `api error (${res.status}): ${t}`, res.status);
   }
 
+  if (ignoreBody) return undefined as T;
   try {
-    return JSON.parse(text) as T;
+    return JSON.parse(res.text) as T;
   } catch {
     throw new StackureError('network', 'invalid JSON response from server', res.status);
   }
@@ -317,14 +318,14 @@ async function directory<T>(path: string, req: IncomingMessage, o: DirectoryOpti
   if (o.cursor) query.push(['cursor', o.cursor]);
   if (o.limit) query.push(['limit', String(o.limit)]);
   for (const id of o.ids ?? []) query.push(['id', id]);
-  const h = new Headers();
+  let h: IncomingHttpHeaders = {};
   const page: DirectoryPage<T> = {
-    items: await getWithSession<T[]>(path, query, token, req, (r) => r.forEach((v, k) => h.set(k, v))),
+    items: await getWithSession<T[]>(path, query, token, req, (r) => (h = r)),
   };
-  const next = h.get('X-Next-Cursor');
-  const total = h.get('X-Total-Count');
-  if (next) page.nextCursor = next;
-  if (total && /^\d+$/.test(total)) page.total = Number(total);
+  const next = h['x-next-cursor'];
+  const total = h['x-total-count'];
+  if (typeof next === 'string' && next) page.nextCursor = next;
+  if (typeof total === 'string' && /^\d+$/.test(total)) page.total = Number(total);
   return page;
 }
 
@@ -453,7 +454,7 @@ function getWithSession<T>(
   query: Record<string, string> | string[][],
   token: string,
   req: IncomingMessage,
-  seen?: (h: Headers) => void,
+  seen?: (h: IncomingHttpHeaders) => void,
 ): Promise<T> {
   return request<T>('GET', path, {
     query,
