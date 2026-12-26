@@ -127,15 +127,16 @@ async function request<T>(method: string, path: string, o: CallOpts = {}): Promi
   if (o.token) headers['Cookie'] = `${PLATFORM_COOKIE}=${o.token}`;
   const body = o.body === undefined ? undefined : JSON.stringify(o.body);
 
-  const start = Date.now();
-  const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  const start = performance.now();
   const timeout = () => new StackureError('timeout', `request timed out after ${REQUEST_TIMEOUT_MS}ms`);
-  const canRetry = (attempt: number) =>
-    method === 'GET' && attempt < MAX_RETRIES && Date.now() - start + RETRY_DELAY_MS < REQUEST_TIMEOUT_MS;
+  const hasRetry = (attempt: number) => method === 'GET' && attempt < MAX_RETRIES;
+  const canRetry = (attempt: number) => hasRetry(attempt) && performance.now() - start + RETRY_DELAY_MS < REQUEST_TIMEOUT_MS;
 
   let last: StackureError | undefined;
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-    if (attempt > 0) await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
+    if (last) await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
+    const remaining = Math.max(0, start + REQUEST_TIMEOUT_MS - performance.now());
+    const signal = AbortSignal.timeout(Math.floor(hasRetry(attempt) ? remaining / (MAX_RETRIES - attempt + 1) : remaining));
 
     let res: Response;
     try {
@@ -147,7 +148,10 @@ async function request<T>(method: string, path: string, o: CallOpts = {}): Promi
         signal,
       });
     } catch (e) {
-      if (signal.aborted) throw timeout();
+      if (signal.aborted) {
+        if (hasRetry(attempt)) continue;
+        throw timeout();
+      }
       last = new StackureError(
         'network',
         `network request failed: ${e instanceof Error ? e.message : String(e)}`,
@@ -169,7 +173,10 @@ async function request<T>(method: string, path: string, o: CallOpts = {}): Promi
     try {
       text = await res.text();
     } catch {
-      if (signal.aborted) throw timeout();
+      if (signal.aborted) {
+        if (hasRetry(attempt)) continue;
+        throw timeout();
+      }
       last = new StackureError('network', 'failed to read response body', res.status);
       if (canRetry(attempt)) continue;
       throw last;
