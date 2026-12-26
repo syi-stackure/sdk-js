@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
+import http, { createServer } from 'node:http';
 import { after, before, beforeEach, test } from 'node:test';
 import { directoryUsers, sendMagicLink, validateSession } from '../dist/index.js';
 
@@ -37,6 +37,22 @@ async function timed(call) {
 
 const session = JSON.stringify({ authenticated: true, user: { user_email: 'user@example.com' } });
 
+test("a retry goes around the app's own global agent, and later calls use it again", async () => {
+  const { globalAgent } = http;
+  let used = 0;
+  http.globalAgent = new (class extends http.Agent {
+    addRequest(...args) {
+      used++;
+      return super.addRequest(...args);
+    }
+  })({ keepAlive: true });
+  answer = (res, n) => n > 1 && res.end(session);
+  for (let i = 0; i < 2; i++) assert.equal((await timed(() => validateSession(req))).authenticated, true);
+  http.globalAgent.destroy();
+  http.globalAgent = globalAgent;
+  assert.deepEqual([requests, used], [3, 2]);
+});
+
 test('a session check whose first request is never answered is answered by the second within the same 2 seconds', async () => {
   answer = (res, n) => n > 1 && res.end(session);
   assert.equal((await timed(() => validateSession(req))).authenticated, true);
@@ -49,7 +65,7 @@ test('a session check whose first body never ends is answered by the second', as
   assert.equal(requests, 2);
 });
 
-test('a session check is answered on a new connection when every pooled one has gone silent', async () => {
+async function silencePooledConnections() {
   const release = [];
   answer = (res) => release.push(() => res.end(session)) === 3 && release.forEach((end) => end());
   await Promise.all([1, 2, 3].map(() => validateSession(req)));
@@ -57,9 +73,23 @@ test('a session check is answered on a new connection when every pooled one has 
   const silent = new Set(sockets);
   requests = 0;
   answer = (res, _, { socket }) => silent.has(socket) || res.end(session);
-  for (let i = 0; i < 3; i++) assert.equal((await timed(() => validateSession(req))).authenticated, true);
-  assert.ok(requests > 3);
-});
+}
+
+for (const [name, call] of [
+  ['session check', () => validateSession(req)],
+  ['POST', () => sendMagicLink('user@example.com')],
+]) {
+  test(`after a ${name} hangs on a silent pooled connection, the next calls are answered at once`, async () => {
+    await silencePooledConnections();
+    const first = await timed(call);
+    assert.equal(first.authenticated ?? first.code, name === 'POST' ? 'timeout' : true);
+    assert.equal(requests, name === 'POST' ? 1 : 2);
+    const start = Date.now();
+    assert.equal((await validateSession(req)).authenticated, true);
+    await sendMagicLink('user@example.com');
+    assert.ok(Date.now() - start < 500, `took ${Date.now() - start}ms`);
+  });
+}
 
 test('directoryUsers reads the next cursor and the total from the headers', async () => {
   answer = (res) => res.writeHead(200, { 'X-Next-Cursor': 'abc', 'X-Total-Count': '7' }).end('[]');

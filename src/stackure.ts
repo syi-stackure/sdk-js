@@ -123,13 +123,27 @@ interface Reply {
   text: string;
 }
 
-function send(url: string, options: http.RequestOptions, body: string | undefined, fresh: boolean): Promise<Reply> {
-  const protocol = url.toLowerCase().startsWith('https:') ? https : http;
-  const shared = protocol.globalAgent as https.Agent;
-  const agent = fresh ? new protocol.Agent({ ...shared.options, keepAlive: false }) : shared;
+let ownAgent: http.Agent | undefined;
+
+function protocolOf(url: string): typeof https {
+  return url.toLowerCase().startsWith('https:') ? https : (http as unknown as typeof https);
+}
+
+function sharedAgent(url: string): http.Agent {
+  return ownAgent ?? protocolOf(url).globalAgent;
+}
+
+function renewAgent(url: string, old: http.Agent): http.Agent {
+  if (old !== sharedAgent(url)) return sharedAgent(url);
+  const { Agent, globalAgent } = protocolOf(url);
+  if (globalAgent.constructor !== Agent) return new Agent({ ...globalAgent.options, keepAlive: false });
+  return (ownAgent = new Agent({ ...globalAgent.options }));
+}
+
+function send(url: string, options: http.RequestOptions, body: string | undefined): Promise<Reply> {
   return new Promise((resolve, reject) => {
-    protocol
-      .request(url, { ...options, agent }, (res) => {
+    protocolOf(url)
+      .request(url, options, (res) => {
         text(res).then((t) => resolve({ status: res.statusCode ?? 0, headers: res.headers, text: t }), reject);
       })
       .on('error', reject)
@@ -155,16 +169,21 @@ async function request<T>(method: string, path: string, o: CallOpts = {}): Promi
   const canRetry = (attempt: number) => hasRetry(attempt) && performance.now() - start + RETRY_DELAY_MS < REQUEST_TIMEOUT_MS;
 
   let last: StackureError | undefined;
+  let agent = sharedAgent(url);
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-    if (last) await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
+    if (last) {
+      agent = renewAgent(url, agent);
+      await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
+    }
     const remaining = Math.max(0, start + REQUEST_TIMEOUT_MS - performance.now());
     const signal = AbortSignal.timeout(Math.floor(hasRetry(attempt) ? remaining / (MAX_RETRIES - attempt + 1) : remaining));
 
     let res: Reply;
     try {
-      res = await send(url, { method, headers, signal }, body, attempt > 0);
+      res = await send(url, { method, headers, signal, agent }, body);
     } catch (e) {
       if (signal.aborted) {
+        agent = renewAgent(url, agent);
         if (hasRetry(attempt)) continue;
         throw timeout();
       }
