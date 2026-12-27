@@ -1,0 +1,33 @@
+name: Release
+run-name: Release ${{ inputs.version }}
+on:
+  workflow_dispatch:
+    inputs:
+      commit: {required: true, type: string}
+      version: {required: true, type: string}
+      digest: {required: true, type: string}
+      node: {required: true, type: string}
+permissions:
+  id-token: write
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.sha == inputs.commit
+    runs-on: ubuntu-latest
+    container: node:${{ inputs.node }}-trixie
+    defaults: {run: {shell: bash}}
+    env:
+      VERSION: ${{ inputs.version }}
+      DIGEST: ${{ inputs.digest }}
+    steps:
+      - run: |
+          git config --global --add safe.directory '*'
+          git init -q
+          git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+          npm install --ignore-scripts
+          npm run build
+          npm pkg set version="$VERSION"
+          chmod -R a+rX src dist *.json *.md LICENSE
+          tarball=$(npm pack --silent)
+          echo "$DIGEST  $tarball" | sha256sum -c
+          npm publish "$tarball" --access public
