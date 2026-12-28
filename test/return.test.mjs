@@ -4,7 +4,7 @@ import { after, before, test } from 'node:test';
 import { auth } from '../dist/index.js';
 
 const token = '11111111-1111-4111-8111-111111111111';
-const session = `stackure_session=${token}`;
+const session = `__Host-stackure_session=${token}`;
 const page = { accept: 'text/html,application/xhtml+xml,*/*;q=0.8', 'sec-fetch-dest': 'document' };
 const deep = '/app/orders?a=1&b=%3B%2F';
 const kept = `__Host-stackure_return=${encodeURIComponent(deep)}`;

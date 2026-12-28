@@ -23,7 +23,7 @@ import { auth, userFromRequest } from 'stackure';
 
 const app = express();
 app.use(auth());
-app.get('/', (req, res) => res.json(userFromRequest(req)));
+app.get('/', (req, res) => res.type('text').send(`Signed in as ${userFromRequest(req).user_email}`));
 app.listen(3000);
 ```
 

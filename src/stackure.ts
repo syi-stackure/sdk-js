@@ -1,6 +1,7 @@
 import http, { type IncomingHttpHeaders, type IncomingMessage } from 'node:http';
 import https from 'node:https';
 import { text } from 'node:stream/consumers';
+import type { TLSSocket } from 'node:tls';
 import {
   DIRECTORY_TEAMS_PATH,
   DIRECTORY_USERS_PATH,
@@ -226,11 +227,22 @@ export function reqUrl(req: IncomingMessage): string {
   return (req as IncomingMessage & { originalUrl?: string }).originalUrl ?? req.url ?? '/';
 }
 
+export function isHttps(req: IncomingMessage): boolean {
+  const proto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0]!.trim().toLowerCase();
+  return (req.socket as TLSSocket)?.encrypted === true || proto === 'https' || proto === 'wss';
+}
+
+export function cookieName(req: IncomingMessage, name: string): string {
+  return isHttps(req) ? `__Host-${name}` : name;
+}
+
+const trimBlank = (s: string): string => s.replace(/^[ \t]+|[ \t]+$/g, '');
+
 export function cookie(req: IncomingMessage, name: string): string {
   for (const part of (req.headers.cookie ?? '').split(';')) {
     const i = part.indexOf('=');
-    if (i > 0 && part.slice(0, i).trim() === name) {
-      const v = part.slice(i + 1).trim();
+    if (i > 0 && trimBlank(part.slice(0, i)) === cookieName(req, name)) {
+      const v = trimBlank(part.slice(i + 1));
       return v.startsWith('"') && v.endsWith('"') ? v.slice(1, -1) : v;
     }
   }

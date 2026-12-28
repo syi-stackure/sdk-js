@@ -20,14 +20,14 @@ after(() => api.close());
 async function run(response) {
   body = JSON.stringify({ authenticated: true, user: { user_email: 'user@example.com' }, ...response });
   const headers = new Map();
-  const req = { method: 'GET', url: '/', headers: { cookie: `stackure_session=${token}`, host: 'app.example.com', 'x-forwarded-proto': 'https' }, socket: {} };
+  const req = { method: 'GET', url: '/', headers: { cookie: `__Host-stackure_session=${token}`, host: 'app.example.com', 'x-forwarded-proto': 'https' }, socket: {} };
   const res = { getHeader: (k) => headers.get(k), setHeader: (k, v) => headers.set(k, v) };
   await new Promise((resolve) => auth()(req, res, resolve));
   return headers.get('Set-Cookie');
 }
 
 test('sets the session cookie again for 400 days when the session is renewed', async () => {
-  assert.deepEqual(await run({ renewed: true }), [`stackure_session=${token}; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=34560000`]);
+  assert.deepEqual(await run({ renewed: true }), [`__Host-stackure_session=${token}; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=34560000`]);
 });
 
 test('leaves the session cookie alone when the session is not renewed', async () => {

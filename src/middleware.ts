@@ -1,7 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { TLSSocket } from 'node:tls';
-import { StackureError } from './errors.js';
 import {
   CODE_COOKIE,
   CODE_MAX_AGE,
@@ -25,7 +23,9 @@ import {
 import {
   bearerToken,
   cookie,
+  cookieName,
   exchangeCode,
+  isHttps,
   isLoopback,
   noteEvents,
   reqUrl,
@@ -49,13 +49,6 @@ type Next = (err?: unknown) => void;
 /** The user attached by `auth()` or `mcp()`, or undefined if the request was not authenticated. */
 export function userFromRequest(req: StackureRequest): User | undefined {
   return req.user;
-}
-
-function isHttps(req: IncomingMessage): boolean {
-  return (
-    (req.socket as TLSSocket)?.encrypted === true ||
-    String(req.headers['x-forwarded-proto'] ?? '').toLowerCase() === 'https'
-  );
 }
 
 /**
@@ -116,8 +109,13 @@ async function validate(token: string, req: IncomingMessage, dev?: DevSignIn): P
   return [session, renewed ?? false];
 }
 
+function logged(what: string, e: unknown): false {
+  console.error(`stackure: ${what}:`, e instanceof Error ? e.message : String(e));
+  return false;
+}
+
 function verifyFailed(e: unknown): VerifyError {
-  console.error('stackure: verification error:', e instanceof Error ? e.message : String(e));
+  logged('verification error', e);
   return { code: 500, message: 'Authentication verification failed' };
 }
 
@@ -187,10 +185,10 @@ async function formField(req: StackureRequest, field: string, origins: string[])
   return raw.length > MAX_HANDOFF_BODY ? '' : (new URLSearchParams(raw).get(field) ?? '');
 }
 
-function setCookie(res: ServerResponse, name: string, value: string, secure: boolean, maxAge?: number) {
-  const parts = [`${name}=${value}`, 'Path=/', 'HttpOnly', 'SameSite=Lax'];
-  if (secure) parts.push('Secure');
-  if (maxAge !== undefined) parts.push(`Max-Age=${maxAge}`);
+function setCookie(req: IncomingMessage, res: ServerResponse, name: string, value: string, maxAge: number) {
+  const parts = [`${cookieName(req, name)}=${value}`, 'Path=/', 'HttpOnly', 'SameSite=Lax'];
+  if (isHttps(req)) parts.push('Secure');
+  parts.push(`Max-Age=${maxAge}`);
 
   const prev = res.getHeader('Set-Cookie');
   const list = prev === undefined ? [] : Array.isArray(prev) ? prev.map(String) : [String(prev)];
@@ -208,10 +206,6 @@ function here(req: IncomingMessage): string {
   return /^\/(?![\/\\])/.test(u) ? u : '/';
 }
 
-function returnCookie(req: IncomingMessage): string {
-  return isHttps(req) ? `__Host-${RETURN_COOKIE}` : RETURN_COOKIE;
-}
-
 function returnPath(url: string): string {
   const [path, ...query] = url.split('?');
   const kept = query.join('?').split('&').filter((p) => !p.startsWith(`${TOKEN_PARAM}=`)).join('&');
@@ -221,13 +215,13 @@ function returnPath(url: string): string {
 
 function keepReturn(req: IncomingMessage, res: ServerResponse) {
   const to = returnPath(reqUrl(req));
-  setCookie(res, returnCookie(req), encodeURIComponent(to), isHttps(req), to ? RETURN_MAX_AGE : 0);
+  setCookie(req, res, RETURN_COOKIE, encodeURIComponent(to), to ? RETURN_MAX_AGE : 0);
 }
 
 function takeReturn(req: IncomingMessage, res: ServerResponse): string {
-  const kept = isPageVisit(req) && cookie(req, returnCookie(req));
+  const kept = isPageVisit(req) && cookie(req, RETURN_COOKIE);
   if (!kept) return '';
-  setCookie(res, returnCookie(req), '', isHttps(req), 0);
+  setCookie(req, res, RETURN_COOKIE, '', 0);
   const to = returnPath(new URLSearchParams(`to=${kept}`).get('to')!);
   return to === returnPath(reqUrl(req)) ? '' : to;
 }
@@ -244,7 +238,7 @@ async function adoptToken(req: StackureRequest, res: ServerResponse): Promise<bo
   }
   if (!session.authenticated) return false;
 
-  setCookie(res, SESSION_COOKIE, token, isHttps(req), SESSION_COOKIE_MAX_AGE);
+  setCookie(req, res, SESSION_COOKIE, token, SESSION_COOKIE_MAX_AGE);
   redirect(res, 303, here(req));
   return true;
 }
@@ -260,7 +254,7 @@ async function stashCode(req: StackureRequest, res: ServerResponse): Promise<boo
   const code = await formField(req, CODE_PARAM, ['null', origin()]);
   if (!/^[0-9a-f]{64}$/.test(code)) return false;
 
-  setCookie(res, CODE_COOKIE, code, isHttps(req), CODE_MAX_AGE);
+  setCookie(req, res, CODE_COOKIE, code, CODE_MAX_AGE);
   redirect(res, 303, here(req));
   return true;
 }
@@ -268,12 +262,11 @@ async function stashCode(req: StackureRequest, res: ServerResponse): Promise<boo
 async function redeemCode(req: StackureRequest, res: ServerResponse): Promise<boolean> {
   const code = cookie(req, CODE_COOKIE);
   if (!code) return false;
-  const secure = isHttps(req);
-  setCookie(res, CODE_COOKIE, '', secure, 0);
-  setCookie(res, VERIFIER_COOKIE, '', secure, 0);
+  setCookie(req, res, CODE_COOKIE, '', 0);
+  setCookie(req, res, VERIFIER_COOKIE, '', 0);
 
   const token = await exchangeCode(code, cookie(req, VERIFIER_COOKIE), req).catch((e: unknown) => {
-    console.error('stackure: localhost sign-in failed:', e instanceof Error ? e.message : String(e));
+    logged('localhost sign-in failed', e);
     return '';
   });
   if (!token) {
@@ -282,7 +275,7 @@ async function redeemCode(req: StackureRequest, res: ServerResponse): Promise<bo
     return true;
   }
 
-  setCookie(res, SESSION_COOKIE, token, secure, SESSION_COOKIE_MAX_AGE);
+  setCookie(req, res, SESSION_COOKIE, token, SESSION_COOKIE_MAX_AGE);
   redirect(res, 303, here(req));
   return true;
 }
@@ -291,7 +284,7 @@ async function redeemCode(req: StackureRequest, res: ServerResponse): Promise<bo
  * Middleware that enforces authentication, and completes Stackure's sign-in
  * handoff by validating the POSTed `session_token` (an app-scoped session
  * token valid only for this app) and storing it as a `stackure_session`
- * cookie on your domain.
+ * cookie on your domain, `__Host-stackure_session` over https.
  *
  * On success the user is attached to `req.user` (see `userFromRequest`).
  * Browser requests (Accept: text/html) redirect to sign-in on 401, and to a
@@ -324,7 +317,7 @@ export function auth() {
 
     if (!result.authenticated && err) {
       if (err.code === 401 && wantsHtml(req) && err.sign_in_url) {
-        if (local) setCookie(res, VERIFIER_COOKIE, verifier, isHttps(req), VERIFIER_MAX_AGE);
+        if (local) setCookie(req, res, VERIFIER_COOKIE, verifier, VERIFIER_MAX_AGE);
         else if (isPageVisit(req)) keepReturn(req, res);
         redirect(res, 302, err.sign_in_url);
         return;
@@ -334,7 +327,7 @@ export function auth() {
       return;
     }
 
-    if (renewed) setCookie(res, SESSION_COOKIE, sessionToken(req), isHttps(req), SESSION_COOKIE_MAX_AGE);
+    if (renewed) setCookie(req, res, SESSION_COOKIE, sessionToken(req), SESSION_COOKIE_MAX_AGE);
     const to = takeReturn(req, res);
     if (to) return redirect(res, 303, to);
     req.user = result.user;
@@ -388,10 +381,7 @@ export function mcp() {
   return async (req: StackureRequest, res: ServerResponse, next: Next): Promise<void> => {
     const path = reqUrl(req).split(/[?#]/)[0];
     const url = `${isHttps(req) ? 'https' : 'http'}://${req.headers.host ?? ''}${path}`;
-    const session = await validateMcp(bearerToken(req), url, req).catch((e: unknown) => {
-      const why = e instanceof StackureError ? `${e.code} ${e.statusCode ?? ''}`.trim() : 'unknown';
-      console.error('stackure: mcp verification error:', why);
-    });
+    const session = await validateMcp(bearerToken(req), url, req).catch((e: unknown) => logged('verification error', e));
     if (!session) return deny(res, 503, 'unavailable');
     noteEvents(session.events_waiting);
 
@@ -432,9 +422,9 @@ export async function logout(req: IncomingMessage, res: ServerResponse): Promise
   }
 
   const token = sessionToken(req);
-  const ok = !isUUID(token) || (await signOut(token, req).then(() => true, () => false));
+  const ok = !isUUID(token) || (await signOut(token, req).then(() => true, (e: unknown) => logged('sign-out error', e)));
   if (res.headersSent) return;
 
-  setCookie(res, SESSION_COOKIE, '', isHttps(req), 0);
+  setCookie(req, res, SESSION_COOKIE, '', 0);
   redirect(res, 303, baseUrl() + (ok ? HOME_PAGE : SIGN_OUT_PAGE));
 }
