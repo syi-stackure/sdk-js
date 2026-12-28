@@ -3,9 +3,6 @@ node_modules/
 dist/
 *.tsbuildinfo
 
-# Lockfile (project pulls latest on every install)
-package-lock.json
-
 # Test + pack artifacts
 coverage/
 *.tgz
