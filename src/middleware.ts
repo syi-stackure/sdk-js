@@ -8,6 +8,9 @@ import {
   CODE_PARAM,
   HOME_PAGE,
   MAX_HANDOFF_BODY,
+  MAX_RETURN,
+  RETURN_COOKIE,
+  RETURN_MAX_AGE,
   SESSION_COOKIE,
   SESSION_COOKIE_MAX_AGE,
   SIGN_IN_PAGE,
@@ -123,6 +126,10 @@ function wantsHtml(req: IncomingMessage): boolean {
   return accept.includes('text/html') && !accept.includes('application/json');
 }
 
+function isPageVisit(req: IncomingMessage): boolean {
+  return req.method === 'GET' && wantsHtml(req) && (req.headers['sec-fetch-dest'] ?? 'document') === 'document';
+}
+
 function failurePage(message: 'appUnavailable' | 'localhostFailed'): string {
   return `${baseUrl()}${SIGN_IN_PAGE}?state=error&message=${message}`;
 }
@@ -199,6 +206,30 @@ function redirect(res: ServerResponse, status: number, url: string) {
 function here(req: IncomingMessage): string {
   const u = reqUrl(req);
   return /^\/(?![\/\\])/.test(u) ? u : '/';
+}
+
+function returnCookie(req: IncomingMessage): string {
+  return isHttps(req) ? `__Host-${RETURN_COOKIE}` : RETURN_COOKIE;
+}
+
+function returnPath(url: string): string {
+  const [path, ...query] = url.split('?');
+  const kept = query.join('?').split('&').filter((p) => !p.startsWith(`${TOKEN_PARAM}=`)).join('&');
+  const to = kept ? `${path}?${kept}` : path!;
+  return /^\/(?![\/\\])[\x21-\x7e]*$/.test(to) && encodeURIComponent(to).length <= MAX_RETURN ? to : '';
+}
+
+function keepReturn(req: IncomingMessage, res: ServerResponse) {
+  const to = returnPath(reqUrl(req));
+  setCookie(res, returnCookie(req), encodeURIComponent(to), isHttps(req), to ? RETURN_MAX_AGE : 0);
+}
+
+function takeReturn(req: IncomingMessage, res: ServerResponse): string {
+  const kept = isPageVisit(req) && cookie(req, returnCookie(req));
+  if (!kept) return '';
+  setCookie(res, returnCookie(req), '', isHttps(req), 0);
+  const to = returnPath(new URLSearchParams(`to=${kept}`).get('to')!);
+  return to === returnPath(reqUrl(req)) ? '' : to;
 }
 
 async function adoptToken(req: StackureRequest, res: ServerResponse): Promise<boolean> {
@@ -294,6 +325,7 @@ export function auth() {
     if (!result.authenticated && err) {
       if (err.code === 401 && wantsHtml(req) && err.sign_in_url) {
         if (local) setCookie(res, VERIFIER_COOKIE, verifier, isHttps(req), VERIFIER_MAX_AGE);
+        else if (isPageVisit(req)) keepReturn(req, res);
         redirect(res, 302, err.sign_in_url);
         return;
       }
@@ -303,6 +335,8 @@ export function auth() {
     }
 
     if (renewed) setCookie(res, SESSION_COOKIE, sessionToken(req), isHttps(req), SESSION_COOKIE_MAX_AGE);
+    const to = takeReturn(req, res);
+    if (to) return redirect(res, 303, to);
     req.user = result.user;
     next();
   };

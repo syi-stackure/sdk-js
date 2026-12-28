@@ -11,11 +11,14 @@ export const SESSION_COOKIE = 'stackure_session';
 export const PLATFORM_COOKIE = 'session';
 export const CODE_COOKIE = 'stackure_code';
 export const VERIFIER_COOKIE = 'stackure_verifier';
+export const RETURN_COOKIE = 'stackure_return';
 export const TOKEN_PARAM = 'session_token';
 export const CODE_PARAM = 'stackure_code';
 export const SESSION_COOKIE_MAX_AGE = 400 * 24 * 3600;
 export const CODE_MAX_AGE = 60;
 export const VERIFIER_MAX_AGE = 15 * 60;
+export const RETURN_MAX_AGE = 10 * 60;
+export const MAX_RETURN = 2048;
 export const VERIFIER_BYTES = 32;
 
 export const MAGIC_LINK_PATH = '/api/public/auth/magic-link/send';
