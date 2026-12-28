@@ -2,11 +2,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 step=$1 made=$2 secrets=$3
+next() { echo "1.$(date -u +%Y%m%d).$({ git tag -l 'v1.*'; npm view stackure versions --json --prefer-online | jq -r '.[]'; } | awk -F. '$3>n{n=$3}END{print n+1}')"; }
 case $step in
 build)
   git fetch -q --tags origin main
   [ -z "$(git status --porcelain)" ] && [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || { echo "release needs a clean checkout of origin/main" >&2; exit 1; }
-  version=1.$(date -u +%Y%m%d).$(git tag -l 'v1.*' | awk -F. '$3>n{n=$3}END{print n+1}')
+  version=$(next)
   script/check
   npm pkg set version="$version"
   chmod -R a+rX dist
@@ -14,7 +15,7 @@ build)
   ;;
 sign)
   git fetch -q --tags origin
-  version=1.$(date -u +%Y%m%d).$(git tag -l 'v1.*' | awk -F. '$3>n{n=$3}END{print n+1}')
+  version=$(next)
   key=$secrets/STACKURE_RELEASE_KEY
   [ "$(ssh-keygen -y -f "$key" | cut -d' ' -f1,2)" = "$(curl -sSf https://stackure.com/release-key.pub | cut -d' ' -f1,2)" ] || { echo "STACKURE_RELEASE_KEY is not the key at https://stackure.com/release-key.pub" >&2; exit 1; }
   sum=$(cd "$made" && sha256sum "stackure-$version.tgz")
@@ -25,7 +26,7 @@ publish)
   version=$(sed -n 's/^tag v//p' "$made/tag")
   digest=$(sed -n "s/  stackure-$version.tgz\$//p" "$made/tag")
   auth=$(printf 'protocol=https\nhost=github.com\n\n' | git credential fill | sed -n 's/^password=/Authorization: Bearer /p')
-  call() { curl -sSf -m 60 -H @<(printf '%s\n' "$auth") "https://api.github.com/repos/syi-stackure/sdk-js/actions/$1" "${@:2}"; }
+  call() { curl -sSf -m 60 -H 'X-GitHub-Api-Version: 2026-03-10' -H @<(printf '%s\n' "$auth") "https://api.github.com/repos/syi-stackure/sdk-js/actions/$1" "${@:2}"; }
   run=$(jq -n --arg commit "$(git rev-parse HEAD)" --arg version "$version" --arg digest "$digest" --arg node "$(node -p process.versions.node)" '{ref: "main", inputs: $ARGS.named}' | call workflows/release.yml/dispatches -d @- | jq -er .workflow_run_id)
   while state=$(call "runs/$run" --retry 5 --retry-all-errors | jq -er '.conclusion // .status'); [[ $state =~ ^(queued|in_progress|pending|requested|waiting)$ ]]; do sleep 5; done
   [ "$state" = success ] || { echo "https://github.com/syi-stackure/sdk-js/actions/runs/$run did not publish: $state" >&2; exit 1; }
