@@ -4,6 +4,7 @@ import { isLoopbackHost, isUUID } from './validation.js';
 export const REQUEST_TIMEOUT_MS = 2000;
 export const MAX_RETRIES = 1;
 export const RETRY_DELAY_MS = 500;
+export const MAX_CHECK_OUTAGE_MS = 60_000;
 export const MAX_EVENTS = 100;
 export const MAX_KNOCK_AGE = 300;
 /** As long as Stackure holds an event for the app that took it. */

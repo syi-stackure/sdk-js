@@ -11,6 +11,7 @@ import {
   EXCHANGE_PATH,
   MAGIC_LINK_PATH,
   DELETE_WAIT_MS,
+  MAX_CHECK_OUTAGE_MS,
   MAX_EVENTS,
   MAX_KNOCK_AGE,
   MAX_RETRIES,
@@ -288,6 +289,19 @@ export async function sendMagicLink(email: string): Promise<MagicLinkResponse> {
   });
 }
 
+let checksFailingSince: number | undefined;
+
+export function noteFailedCheck(): boolean {
+  const now = performance.now();
+  return now - (checksFailingSince ??= now) > MAX_CHECK_OUTAGE_MS;
+}
+
+function answeredCheck<T extends Session>(s: T): T {
+  const session = withFacts(s);
+  checksFailingSince = undefined;
+  return session;
+}
+
 export async function validateToken(token: string, req: IncomingMessage, dev?: DevSignIn): Promise<Session & Validated> {
   const id = appId();
 
@@ -300,7 +314,7 @@ export async function validateToken(token: string, req: IncomingMessage, dev?: D
     query['return'] = dev.url;
     query['challenge'] = dev.challenge;
   }
-  return withFacts(
+  return answeredCheck(
     await getWithSession<Session & Validated>(VALIDATE_PATH, query, isUUID(token) ? token : '', req),
   );
 }
@@ -591,7 +605,7 @@ export interface McpSession extends Session {
 }
 
 export async function validateMcp(token: string, mcp: string, req: IncomingMessage): Promise<McpSession & Validated> {
-  return withFacts(
+  return answeredCheck(
     await request<McpSession & Validated>('GET', VALIDATE_PATH, {
       query: { app_id: appId(), mcp },
       ua: req.headers['user-agent'] ?? '',

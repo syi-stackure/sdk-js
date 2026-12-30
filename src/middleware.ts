@@ -20,6 +20,7 @@ import {
   baseUrl,
   origin,
 } from './config.js';
+import { StackureError } from './errors.js';
 import {
   bearerToken,
   cookie,
@@ -29,6 +30,7 @@ import {
   isLoopback,
   knockStatus,
   noteEvents,
+  noteFailedCheck,
   reqUrl,
   sessionToken,
   signOut,
@@ -72,7 +74,7 @@ async function check(req: IncomingMessage, dev?: DevSignIn): Promise<[VerifyResu
   try {
     [session, renewed] = await validate(sessionToken(req), req, dev);
   } catch (e) {
-    return [{ authenticated: false, error: verifyFailed(e) }, false];
+    return [{ authenticated: false, error: verifyFailed(req, e) }, false];
   }
 
   const user = session.user;
@@ -110,13 +112,18 @@ async function validate(token: string, req: IncomingMessage, dev?: DevSignIn): P
   return [session, renewed ?? false];
 }
 
-function logged(what: string, e: unknown): false {
-  console.error(`stackure: ${what}:`, e instanceof Error ? e.message : String(e));
+function logged(what: string, e: unknown, level: 'error' | 'info' = 'error'): false {
+  console[level](`stackure: ${what}:`, e instanceof Error ? e.message : String(e));
   return false;
 }
 
-function verifyFailed(e: unknown): VerifyError {
-  logged('verification error', e);
+function logCheckError(req: IncomingMessage, e: unknown): false {
+  const refused = !(e instanceof StackureError) || e.code === 'validation' || Math.floor((e.statusCode ?? 0) / 100) === 4;
+  return logged('verification error', e, !req.socket?.destroyed && (refused || noteFailedCheck()) ? 'error' : 'info');
+}
+
+function verifyFailed(req: IncomingMessage, e: unknown): VerifyError {
+  logCheckError(req, e);
   return { code: 500, message: 'Authentication verification failed' };
 }
 
@@ -234,7 +241,7 @@ async function adoptToken(req: StackureRequest, res: ServerResponse): Promise<bo
   try {
     [session] = await validate(token, req);
   } catch (e) {
-    refuse(req, res, verifyFailed(e));
+    refuse(req, res, verifyFailed(req, e));
     return true;
   }
   if (!session.authenticated) return false;
@@ -394,7 +401,7 @@ export function mcp() {
     if (await answerKnock(req, res)) return;
     const path = reqUrl(req).split(/[?#]/)[0];
     const url = `${isHttps(req) ? 'https' : 'http'}://${req.headers.host ?? ''}${path}`;
-    const session = await validateMcp(bearerToken(req), url, req).catch((e: unknown) => logged('verification error', e));
+    const session = await validateMcp(bearerToken(req), url, req).catch((e: unknown) => logCheckError(req, e));
     if (!session) return deny(res, 503, 'unavailable');
     noteEvents(session.events_waiting);
 
