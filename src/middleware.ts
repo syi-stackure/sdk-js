@@ -112,18 +112,18 @@ async function validate(token: string, req: IncomingMessage, dev?: DevSignIn): P
   return [session, renewed ?? false];
 }
 
-function logged(what: string, e: unknown, level: 'error' | 'info' = 'error'): false {
+function logged(what: string, e: unknown, level: 'error' | 'info'): false {
   console[level](`stackure: ${what}:`, e instanceof Error ? e.message : String(e));
   return false;
 }
 
-function logCheckError(req: IncomingMessage, e: unknown): false {
+function logFailedCall(req: IncomingMessage, what: string, e: unknown): false {
   const refused = !(e instanceof StackureError) || e.code === 'validation' || Math.floor((e.statusCode ?? 0) / 100) === 4;
-  return logged('verification error', e, !req.socket?.destroyed && (refused || noteFailedCheck()) ? 'error' : 'info');
+  return logged(what, e, !req.socket?.destroyed && (refused || noteFailedCheck()) ? 'error' : 'info');
 }
 
 function verifyFailed(req: IncomingMessage, e: unknown): VerifyError {
-  logCheckError(req, e);
+  logFailedCall(req, 'verification error', e);
   return { code: 500, message: 'Authentication verification failed' };
 }
 
@@ -285,7 +285,7 @@ async function redeemCode(req: StackureRequest, res: ServerResponse): Promise<bo
   setCookie(req, res, VERIFIER_COOKIE, '', 0);
 
   const token = await exchangeCode(code, cookie(req, VERIFIER_COOKIE), req).catch((e: unknown) => {
-    logged('localhost sign-in failed', e);
+    logged('localhost sign-in failed', e, 'info');
     return '';
   });
   if (!token) {
@@ -401,7 +401,7 @@ export function mcp() {
     if (await answerKnock(req, res)) return;
     const path = reqUrl(req).split(/[?#]/)[0];
     const url = `${isHttps(req) ? 'https' : 'http'}://${req.headers.host ?? ''}${path}`;
-    const session = await validateMcp(bearerToken(req), url, req).catch((e: unknown) => logCheckError(req, e));
+    const session = await validateMcp(bearerToken(req), url, req).catch((e: unknown) => logFailedCall(req, 'verification error', e));
     if (!session) return deny(res, 503, 'unavailable');
     noteEvents(session.events_waiting);
 
@@ -442,7 +442,7 @@ export async function logout(req: IncomingMessage, res: ServerResponse): Promise
   }
 
   const token = sessionToken(req);
-  const ok = !isUUID(token) || (await signOut(token, req).then(() => true, (e: unknown) => logged('sign-out error', e)));
+  const ok = !isUUID(token) || (await signOut(token, req).then(() => true, (e: unknown) => logFailedCall(req, 'sign-out error', e)));
   if (res.headersSent) return;
 
   setCookie(req, res, SESSION_COOKIE, '', 0);

@@ -289,16 +289,18 @@ export async function sendMagicLink(email: string): Promise<MagicLinkResponse> {
   });
 }
 
-let checksFailingSince: number | undefined;
+let outage: { since: number; lastFailure: number; answered: boolean } | undefined;
 
 export function noteFailedCheck(): boolean {
   const now = performance.now();
-  return now - (checksFailingSince ??= now) > MAX_CHECK_OUTAGE_MS;
+  const ended = !outage || (outage.answered && now - outage.lastFailure > MAX_CHECK_OUTAGE_MS);
+  outage = { since: ended ? now : outage!.since, lastFailure: now, answered: false };
+  return now - outage.since > MAX_CHECK_OUTAGE_MS;
 }
 
 function answeredCheck<T extends Session>(s: T): T {
   const session = withFacts(s);
-  checksFailingSince = undefined;
+  if (outage) outage.answered = true;
   return session;
 }
 

@@ -4,27 +4,38 @@ import { createServer, request } from 'node:http';
 import { test } from 'node:test';
 
 const token = '11111111-1111-4111-8111-111111111111';
-const session = JSON.stringify({ authenticated: true, user: { user_id: 'u1' } });
-const steps = [
+const user = { user_id: 'u', account_id: 'a', user_email: 'user@example.com', user_first_name: 'A', user_last_name: 'B' };
+const session = JSON.stringify({ authenticated: true, user });
+const checks = [
   ['refused app', 0, 403, 'error'],
   ['unknown app', 0, 400, 'error'],
   ['over the rate limit', 0, 429, 'error'],
   ['first 5xx, a refusal long before', 61, 500, 'info'],
-  ['5xx for under a minute', 59, 500, 'info'],
-  ['visitor without a session', 0, 'no session', undefined],
-  ['5xx for over a minute', 2, 500, 'error'],
+  ['answered in an outage', 30, 200, undefined],
+  ['5xx for under a minute', 20, 500, 'info'],
+  ['5xx for over a minute, others answered', 15, 500, 'error'],
   ['caller gone in an outage', 0, 'gone', 'info'],
   ['refused in an outage', 0, 403, 'error'],
   ['5xx after a refusal', 0, 500, 'error'],
   ['answered', 0, 200, undefined],
-  ['5xx after an answer', 0, 500, 'info'],
-  ['timeout', 0, 'timeout', 'info'],
-  ['network failure', 0, 'network', 'info'],
+  ['5xx a minute after the last, answered between', 61, 500, 'info'],
+  ['visitor without a session', 0, 'no session', undefined],
+  ['5xx a minute after the last, none answered', 61, 500, 'error'],
   ['answered again', 0, 200, undefined],
+  ['timeout', 61, 'timeout', 'info'],
+  ['network failure', 0, 'network', 'info'],
+  ['answered at last', 0, 200, undefined],
 ];
+const signOuts = [
+  ['first 5xx', 61, 500, 'info'],
+  ['refused', 0, 403, 'error'],
+  ['signed out', 0, 200, undefined],
+  ['5xx for over a minute, a sign-out between', 61, 500, 'error'],
+];
+const localSignIns = [['a code nobody gave', 0, 403, 'info']];
 
-test('a failed check is logged at error only when it is refused or lasts', async (t) => {
-  const { auth, mcp } = await import('../dist/index.js');
+test('a failed call is logged at error only when it is refused or lasts', async (t) => {
+  const { auth, logout, mcp } = await import('../dist/index.js');
   let ahead = 0;
   let act;
   let caller;
@@ -42,7 +53,7 @@ test('a failed check is logged at error only when it is refused or lasts', async
     }
     res.writeHead(typeof act === 'number' ? act : 500).end(session);
   });
-  const handlers = { auth: auth(), mcp: mcp() };
+  const handlers = { auth: auth(), mcp: mcp(), logout, localhost: auth() };
   const app = createServer((req, res) => {
     handled.res = res;
     handled.end(handlers[req.url.slice(1)](req, res, () => res.end()));
@@ -53,7 +64,7 @@ test('a failed check is logged at error only when it is refused or lasts', async
   process.env.STACKURE_BASE_URL = `http://127.0.0.1:${api.address().port}`;
   process.env.STACKURE_APP_ID = token;
   process.env.STACKURE_APP_SECRET = 'secret';
-  for (const path of ['auth', 'mcp']) {
+  for (const [path, steps] of Object.entries({ auth: checks, mcp: checks, logout: signOuts, localhost: localSignIns })) {
     for (const [name, seconds, does, level] of steps) {
       if (does === 'no session' && path === 'mcp') continue;
       ahead += seconds;
@@ -62,7 +73,11 @@ test('a failed check is logged at error only when it is refused or lasts', async
       handled = {};
       const ended = new Promise((resolve) => (handled.end = resolve));
       const cookie = does === 'no session' ? '' : `__Host-stackure_session=${token}`;
-      caller = request({ port: app.address().port, path: `/${path}`, headers: { host: 'app.example.com', 'x-forwarded-proto': 'https', cookie } });
+      const headers =
+        path === 'localhost'
+          ? { host: 'localhost:3000', cookie: `stackure_code=${'a'.repeat(64)}` }
+          : { host: 'app.example.com', 'x-forwarded-proto': 'https', 'sec-fetch-site': 'same-origin', cookie };
+      caller = request({ port: app.address().port, path: `/${path}`, method: path === 'logout' ? 'POST' : 'GET', headers });
       caller.on('response', (res) => res.resume()).on('error', () => {}).end();
       await ended;
       assert.deepEqual(logged, level ? [level] : [], `${path}, ${name}`);
