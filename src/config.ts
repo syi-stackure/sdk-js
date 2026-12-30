@@ -5,6 +5,9 @@ export const REQUEST_TIMEOUT_MS = 2000;
 export const MAX_RETRIES = 1;
 export const RETRY_DELAY_MS = 500;
 export const MAX_EVENTS = 100;
+export const MAX_KNOCK_AGE = 300;
+/** As long as Stackure holds an event for the app that took it. */
+export const DELETE_WAIT_MS = 300_000;
 export const MAX_HANDOFF_BODY = 4096;
 
 export const SESSION_COOKIE = 'stackure_session';
@@ -67,7 +70,7 @@ function readBaseUrl(): { baseUrl: string; baseUrlError: string; origin: string 
 }
 
 function readEnv(): Env {
-  const appId = process.env['STACKURE_APP_ID'] ?? '';
+  const appId = (process.env['STACKURE_APP_ID'] ?? '').toLowerCase();
   const appSecret = process.env['STACKURE_APP_SECRET'] ?? '';
   return Object.freeze({
     ...readBaseUrl(),
@@ -82,7 +85,7 @@ function readEnv(): Env {
   });
 }
 
-function env(): Env {
+export function env(): Env {
   return (loaded ??= readEnv());
 }
 

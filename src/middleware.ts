@@ -27,6 +27,7 @@ import {
   exchangeCode,
   isHttps,
   isLoopback,
+  knockStatus,
   noteEvents,
   reqUrl,
   sessionToken,
@@ -259,6 +260,17 @@ async function stashCode(req: StackureRequest, res: ServerResponse): Promise<boo
   return true;
 }
 
+async function answerKnock(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
+  const signature = req.headers['stackure-signature'];
+  if (req.method !== 'POST' || !signature) return false;
+  const gone = new AbortController();
+  res.once('close', () => gone.abort());
+  const status = await knockStatus(String(signature), gone.signal);
+  if (status === 204) res.writeHead(status).end();
+  else deny(res, status, status === 401 ? 'invalid signature' : 'closed organizations not deleted yet');
+  return true;
+}
+
 async function redeemCode(req: StackureRequest, res: ServerResponse): Promise<boolean> {
   const code = cookie(req, CODE_COOKIE);
   if (!code) return false;
@@ -306,7 +318,7 @@ async function redeemCode(req: StackureRequest, res: ServerResponse): Promise<bo
  */
 export function auth() {
   return async (req: StackureRequest, res: ServerResponse, next: Next): Promise<void> => {
-    if (await adoptToken(req, res)) return;
+    if ((await answerKnock(req, res)) || (await adoptToken(req, res))) return;
 
     const local = isLoopback(req);
     if (local && ((await stashCode(req, res)) || (await redeemCode(req, res)))) return;
@@ -379,6 +391,7 @@ function deny(res: ServerResponse, status: number, error: string) {
  */
 export function mcp() {
   return async (req: StackureRequest, res: ServerResponse, next: Next): Promise<void> => {
+    if (await answerKnock(req, res)) return;
     const path = reqUrl(req).split(/[?#]/)[0];
     const url = `${isHttps(req) ? 'https' : 'http'}://${req.headers.host ?? ''}${path}`;
     const session = await validateMcp(bearerToken(req), url, req).catch((e: unknown) => logged('verification error', e));

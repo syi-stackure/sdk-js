@@ -1,3 +1,5 @@
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { EventEmitter, once } from 'node:events';
 import http, { type IncomingHttpHeaders, type IncomingMessage } from 'node:http';
 import https from 'node:https';
 import { text } from 'node:stream/consumers';
@@ -8,7 +10,9 @@ import {
   EVENTS_PATH,
   EXCHANGE_PATH,
   MAGIC_LINK_PATH,
+  DELETE_WAIT_MS,
   MAX_EVENTS,
+  MAX_KNOCK_AGE,
   MAX_RETRIES,
   PLATFORM_COOKIE,
   REQUEST_TIMEOUT_MS,
@@ -20,6 +24,7 @@ import {
   appId,
   appSecret,
   configuredAppSecret,
+  env,
   requiredBaseUrl,
 } from './config.js';
 import { StackureError } from './errors.js';
@@ -374,8 +379,10 @@ interface AppEvents {
 }
 
 let orgClosed: OrgClosed | undefined;
-let draining = false;
+let draining: Promise<boolean> | undefined;
 let unhandled = false;
+const deleting = new Set<string>();
+const drains = new EventEmitter().setMaxListeners(0);
 
 /**
  * Register the function that deletes what the app stores for a closed
@@ -385,17 +392,38 @@ let unhandled = false;
  *
  * `accountId` is the closed organization's ID, the same value as
  * `User.account_id`. There is no scheduled job, endpoint or setting to add.
- * The SDK checks once when `onOrgClosed` is called, and Stackure reports new
- * closures on the session checks the SDK already makes. The SDK then runs the
- * function in the background, once for each closed organization, and tells
- * Stackure each one is done when the function returns or its promise
- * resolves. Calling `onOrgClosed` again replaces the function.
+ * Stackure tells the app at once with a signed POST to its registered URL, or
+ * its MCP URL, that says only that closures wait. `auth()` and `mcp()` check
+ * the signature and answer it before your code and before any session check.
+ * The SDK also checks once when `onOrgClosed` is called, and Stackure reports
+ * waiting closures on the session checks the SDK already makes. The SDK then
+ * runs the function once for each closed organization and tells Stackure each
+ * one is done when the function returns or its promise resolves. Calling
+ * `onOrgClosed` again replaces the function.
  *
- * The same organization can arrive again, for example when the app stops
- * between deleting and telling Stackure, so the function must also succeed
- * when there is nothing left to delete. When it throws or its promise
- * rejects, the SDK logs it and tries that organization again on a later
- * check, at least 5 minutes later. Stackure keeps each one waiting for 1 year.
+ * `auth()` or `mcp()` must run for every method on that URL, such as with
+ * `app.use(auth())`, and before any middleware that turns away a POST from
+ * another site, such as a CSRF check, as the sign-in handoff needs too. Let a
+ * POST with a `Stackure-Signature` header through a firewall or bot filter in
+ * front of the app. If one can't get through, Stackure tries again for about
+ * 7 days, and the next session check still delivers.
+ *
+ * The function must be safe to repeat and to overlap: the same organization
+ * can arrive again, for example when the app stops between deleting and
+ * telling Stackure, and 2 copies of the app can delete it at the same time. It
+ * must also succeed when there is nothing left to delete. When it throws or its
+ * promise rejects, the SDK logs it, goes on to the next organization, and tries
+ * that one again when Stackure next tells it or on a later check, at least 5
+ * minutes later. When it still runs after 5 minutes, the SDK logs that, goes on
+ * to the next organization, and tells Stackure when it ends. Stackure keeps
+ * each one waiting for 1 year.
+ *
+ * Stackure's POST is answered when the deletes are done. Stackure waits 1
+ * minute for the answer, and a delete carries on after that for as long as the
+ * process runs. Some hosts, such as serverless ones, stop a process once it has
+ * answered or its caller has hung up, or end a request sooner. There, hand a
+ * delete that can take longer to the host's own background job, or do it in
+ * steps that are safe to repeat and throw until all are done.
  *
  * Until `onOrgClosed` is registered, the SDK logs once that closed
  * organizations are waiting, and the app's page in Stackure shows how many.
@@ -415,54 +443,103 @@ export function onOrgClosed(fn: (accountId: string) => unknown): void {
 }
 
 export function noteEvents(waiting = 0): void {
-  if (waiting <= 0) return;
-  if (!orgClosed) {
-    if (!unhandled) {
-      unhandled = true;
-      const orgs = waiting === 1 ? '1 closed organization is' : `${waiting} closed organizations are`;
-      console.error(`stackure: ${orgs} waiting for this app to delete their data. Register stackure.onOrgClosed to delete it.`);
-    }
-    return;
+  if (waiting > 0 && handled()) drainEvents();
+}
+
+function handled(): boolean {
+  if (!orgClosed && !unhandled) {
+    unhandled = true;
+    console.error('stackure: closed organizations are waiting for this app to delete their data. Register stackure.onOrgClosed to delete it.');
   }
-  drainEvents();
+  return orgClosed !== undefined;
 }
 
 function drainEvents(): void {
-  const fn = orgClosed;
-  if (!fn || draining) return;
-  draining = true;
-  processEvents(fn)
-    .catch((e: unknown) => {
-      console.error('stackure: closed organizations not deleted yet:', e instanceof Error ? e.message : String(e));
-    })
+  if (!orgClosed || draining) return;
+  draining = processEvents(orgClosed)
+    .catch(notDeleted)
     .finally(() => {
-      draining = false;
+      draining = undefined;
+      drains.emit('end');
     });
 }
 
-async function processEvents(fn: OrgClosed): Promise<void> {
+/**
+ * The status that answers a knock, Stackure saying that events wait. A drain
+ * already running may have missed them, so it runs another, unless the sender
+ * hangs up first. Once started, the drain carries on without the sender.
+ */
+export async function knockStatus(signature: string, gone: AbortSignal): Promise<204 | 401 | 503> {
+  if (!signedNow(signature)) return 401;
+  if (!handled()) return 503;
+  while (draining && !gone.aborted) await once(drains, 'end', { signal: gone }).catch(() => {});
+  if (gone.aborted) return 503;
+  drainEvents();
+  return (await draining) ? 204 : 503;
+}
+
+function signedNow(signature: string): boolean {
+  const [sent = '', ...signatures] = signature.split(',');
+  const at = /^t=(\d{1,12})$/.exec(sent)?.[1];
+  const { appId: id, appSecret: secret } = env();
+  if (!at || !id || !secret || Math.abs(Date.now() / 1000 - Number(at)) > MAX_KNOCK_AGE) return false;
+  const key = createHash('sha256').update(secret).digest('hex');
+  const want = Buffer.from(`v1=${createHmac('sha256', key).update(`${at}.${id}`).digest('hex')}`);
+  return signatures.some((s) => {
+    const one = Buffer.from(s);
+    return one.length === want.length && timingSafeEqual(one, want);
+  });
+}
+
+/** One organization that fails or never ends keeps no other waiting: the rest are deleted and acknowledged. */
+async function processEvents(fn: OrgClosed): Promise<boolean> {
   let ack: string[] = [];
+  let done = true;
   for (;;) {
     const res = await takeEvents(ack, MAX_EVENTS);
     ack = [];
-    let err: Error | undefined;
+    let page = true;
     for (const e of res.events) {
       if (e.type !== 'org.closed') continue;
-      err = await runOrgClosed(fn, e.data.account_id);
-      if (err) break;
-      ack.push(e.id);
+      const err = await deleteOrg(fn, e);
+      if (err) page = notDeleted(err);
+      else ack.push(e.id);
     }
-    if (!err && res.more) continue;
-    if (ack.length > 0) {
-      try {
-        await takeEvents(ack, 0);
-      } catch (e) {
-        err ??= e instanceof Error ? e : new Error(String(e));
-      }
-    }
-    if (err) throw err;
-    return;
+    done &&= page;
+    if (res.more && (page || ack.length > 0)) continue;
+    if (ack.length > 0) await takeEvents(ack, 0);
+    return done;
   }
+}
+
+function notDeleted(e: unknown): false {
+  console.error('stackure: closed organizations not deleted yet:', e instanceof Error ? e.message : String(e));
+  return false;
+}
+
+/**
+ * A delete still running after DELETE_WAIT_MS is left to finish on its own, and
+ * to be acknowledged then. Meanwhile it isn't started again.
+ */
+async function deleteOrg(fn: OrgClosed, e: AppEvent): Promise<Error | undefined> {
+  const id = e.data.account_id;
+  if (deleting.has(id)) return new Error(`deleting organization ${id} still runs`);
+  deleting.add(id);
+  const ended = runOrgClosed(fn, id).finally(() => deleting.delete(id));
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<true>((resolve) => {
+    timer = setTimeout(() => resolve(true), DELETE_WAIT_MS).unref();
+  });
+  const err = await Promise.race([ended, late]);
+  clearTimeout(timer);
+  if (err !== true) return err;
+  ended
+    .then(async (failed) => {
+      if (failed) throw failed;
+      await takeEvents([e.id], 0);
+    })
+    .catch(notDeleted);
+  return new Error(`deleting organization ${id} still runs after ${DELETE_WAIT_MS / 60_000} minutes`);
 }
 
 async function runOrgClosed(fn: OrgClosed, accountId: string): Promise<Error | undefined> {
