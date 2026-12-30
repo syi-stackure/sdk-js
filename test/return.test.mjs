@@ -13,7 +13,7 @@ let api;
 let app;
 
 before(async () => {
-  api = createServer((_, res) => res.end(JSON.stringify({ authenticated: true, user: { user_email: 'user@example.com' } })));
+  api = createServer((_, res) => res.end(JSON.stringify({ authenticated: true, user: { user_id: 'u', account_id: 'a', user_email: 'user@example.com', user_first_name: 'A', user_last_name: 'B' } })));
   app = createServer((req, res) => {
     req.originalUrl = req.url;
     req.url = req.url.replace(/^\/app/, '') || '/';

@@ -589,10 +589,14 @@ function getWithSession<T>(
   });
 }
 
+const USER_FIELDS = ['user_id', 'account_id', 'user_email', 'user_first_name', 'user_last_name'] as const;
+
 function withFacts<T extends Session>(s: T): T {
   if (s.user) {
-    s.user.user_is_app_admin ??= false;
-    s.user.user_teams ??= [];
+    const user = s.user;
+    if (USER_FIELDS.some((f) => typeof user[f] !== 'string')) throw new StackureError('network', 'unexpected user payload format');
+    user.user_is_app_admin ??= false;
+    user.user_teams ??= [];
   }
   return s;
 }

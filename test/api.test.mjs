@@ -6,7 +6,7 @@ import { text } from 'node:stream/consumers';
 import { auth, directoryUsers, logout, mcp, onOrgClosed, userFromRequest } from '../dist/index.js';
 
 const token = '11111111-1111-4111-8111-111111111111';
-const user = { user_id: 'u1', user_email: 'user@example.com' };
+const user = { user_id: 'u1', account_id: 'a1', user_email: 'user@example.com', user_first_name: 'A', user_last_name: 'B' };
 const cookie = `__Host-stackure_session=${token}`;
 const cleared = ['__Host-stackure_session=; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=0'];
 let api;

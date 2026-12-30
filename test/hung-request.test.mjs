@@ -35,7 +35,7 @@ async function timed(call) {
   return result;
 }
 
-const session = JSON.stringify({ authenticated: true, user: { user_email: 'user@example.com' } });
+const session = JSON.stringify({ authenticated: true, user: { user_id: 'u', account_id: 'a', user_email: 'user@example.com', user_first_name: 'A', user_last_name: 'B' } });
 
 test("a retry goes around the app's own global agent, and later calls use it again", async () => {
   const { globalAgent } = http;
