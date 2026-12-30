@@ -14,6 +14,7 @@ import {
   MAX_CHECK_OUTAGE_MS,
   MAX_EVENTS,
   MAX_KNOCK_AGE,
+  MAX_OUTAGE_GAP_MS,
   MAX_RETRIES,
   PLATFORM_COOKIE,
   REQUEST_TIMEOUT_MS,
@@ -293,7 +294,7 @@ let outage: { since: number; lastFailure: number; answered: boolean } | undefine
 
 export function noteFailedCheck(): boolean {
   const now = performance.now();
-  const ended = !outage || (outage.answered && now - outage.lastFailure > MAX_CHECK_OUTAGE_MS);
+  const ended = !outage || (outage.answered && now - outage.lastFailure > MAX_OUTAGE_GAP_MS);
   outage = { since: ended ? now : outage!.since, lastFailure: now, answered: false };
   return now - outage.since > MAX_CHECK_OUTAGE_MS;
 }
